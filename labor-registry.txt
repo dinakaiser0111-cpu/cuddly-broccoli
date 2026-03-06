@@ -1,0 +1,498 @@
+import { useState } from "react";
+import * as XLSX from "xlsx";
+
+// ── Справочники ────────────────────────────────────────────────────────────────
+const DICT = {
+  docTypes: [
+    "Технологическая карта","Нормативная карта трудозатрат","Хронометражная карта",
+    "Табель учёта рабочего времени (Т-13)","Наряд-задание","Акт выполненных работ",
+    "Приказ об утверждении норм выработки","Плановая калькуляция трудозатрат",
+    "Отчёт о выполнении плана по труду","Фотография рабочего дня",
+    "Листок учёта простоев","Маршрутная карта",
+  ],
+  prefixes: {
+    "Технологическая карта":"ТК","Нормативная карта трудозатрат":"НК",
+    "Хронометражная карта":"ХК","Табель учёта рабочего времени (Т-13)":"Т-13",
+    "Наряд-задание":"НЗ","Акт выполненных работ":"АВР",
+    "Приказ об утверждении норм выработки":"Пр","Плановая калькуляция трудозатрат":"ПК",
+    "Отчёт о выполнении плана по труду":"ОТ","Фотография рабочего дня":"ФРД",
+    "Листок учёта простоев":"ЛУП","Маршрутная карта":"МК",
+  },
+  departments: [
+    "Производственный отдел","ОТиЗ","Отдел кадров","Цех №1","Цех №2","Цех №3",
+    "Технический отдел","Отдел главного технолога","Служба качества (СМК)",
+    "Дирекция","ПЭО","Бухгалтерия",
+  ],
+  positions: {
+    "Производственный отдел":["Начальник производства","Диспетчер","Технолог"],
+    "ОТиЗ":["Начальник ОТиЗ","Нормировщик","Экономист по труду"],
+    "Отдел кадров":["Начальник ОК","Инспектор ОК","Специалист по кадрам"],
+    "Цех №1":["Начальник цеха","Мастер цеха","Старший мастер"],
+    "Цех №2":["Начальник цеха","Мастер цеха","Старший мастер"],
+    "Цех №3":["Начальник цеха","Мастер цеха","Старший мастер"],
+    "Технический отдел":["Главный инженер","Инженер-технолог","Конструктор"],
+    "Отдел главного технолога":["Главный технолог","Технолог 1 кат.","Технолог 2 кат."],
+    "Служба качества (СМК)":["Начальник СМК","Инженер по качеству","Аудитор СМК"],
+    "Дирекция":["Генеральный директор","Технический директор","Директор по производству"],
+    "ПЭО":["Начальник ПЭО","Экономист","Ведущий экономист"],
+    "Бухгалтерия":["Главный бухгалтер","Бухгалтер","Бухгалтер расчётного отдела"],
+  },
+  statuses:[
+    {label:"Действующий",   color:"#16a34a"},
+    {label:"На согласовании",color:"#d97706"},
+    {label:"Аннулирован",   color:"#dc2626"},
+    {label:"Исполнен",      color:"#2563eb"},
+    {label:"Требует актуализации",color:"#9333ea"},
+  ],
+  storages:[
+    "Сервер / СМК/Реестры","Сервер / Архив/НД","1С:ЗУП","1С:Производство",
+    "Бумажный архив / Папка ОК","Бумажный архив / Цех №1","Бумажный архив / Цех №2",
+    "Архив дирекции","SharePoint / Документы",
+  ],
+  bases:[
+    "ГОСТ Р ИСО 9001-2015","ТК РФ ст. 160","ТК РФ ст. 162","ТК РФ ст. 157",
+    "Постановление Минтруда","Постановление Госкомстата №1 от 05.01.2004",
+    "Методические рекомендации НИИ труда","ГОСТ 3.1118-82 (ЕСТД)",
+    "Внутренний стандарт / СТО","Положение об оплате труда",
+  ],
+};
+
+// ── Helpers ────────────────────────────────────────────────────────────────────
+const todayStr = () => new Date().toISOString().split("T")[0];
+const fmtDate  = (d) => d ? d.split("-").reverse().join(".") : "";
+const calcDev  = (p, f) => {
+  const pn = parseFloat(p), fn = parseFloat(f);
+  if (isNaN(pn)||isNaN(fn)||p===""||f==="") return { abs:null, pct:null };
+  const abs = parseFloat((fn-pn).toFixed(2));
+  const pct = pn === 0 ? null : parseFloat(((abs/pn)*100).toFixed(1));
+  return { abs, pct };
+};
+const uid = () => Math.random().toString(36).slice(2,9);
+const EMPTY = () => ({
+  id:uid(), docName:"", code:"", docType:"", dept:"", position:"",
+  dateCreate:todayStr(), dateApprove:"", validUntil:"", planH:"", factH:"",
+  base:"", status:"Действующий", storage:"", checkNote:"", note:"",
+});
+
+// ── XLSX Export ────────────────────────────────────────────────────────────────
+function exportXLSX(rows, meta) {
+  const wb = XLSX.utils.book_new();
+
+  // ── Sheet 1: Реестр ──────────────────────────────────────────────────────────
+  const aoa = [];
+  aoa.push(["РЕЕСТР ДОКУМЕНТОВ, ПОДТВЕРЖДАЮЩИХ ТРУДОЁМКОСТЬ","","","","","","","","","","","","","","","","",""]);
+  aoa.push(["Система менеджмента качества  |  Форма СМК-ТР-01","","","","","","","","","","","","","","","","",""]);
+  aoa.push([
+    "Организация:", meta.org||"", "",
+    "Подразделение:", meta.dept||"", "",
+    "Период:", meta.period||"", "",
+    "Ответственный:", meta.resp||"", "", "",
+    "Версия:","1.0","",
+    "Дата:", fmtDate(todayStr())
+  ]);
+  aoa.push([]);
+  aoa.push([
+    "№ п/п","Наименование документа","Шифр / обозначение","Вид документа",
+    "Подразделение / исполнитель","Должность исполнителя","Дата создания",
+    "Дата утверждения","Срок действия",
+    "Плановая трудоёмкость, ч.-ч.","Фактическая трудоёмкость, ч.-ч.",
+    "Отклонение, ч.-ч.","Отклонение, %",
+    "Основание (НД / приказ)","Статус документа","Место хранения",
+    "Отметка о проверке","Примечание"
+  ]);
+
+  rows.forEach((r, i) => {
+    const dev = calcDev(r.planH, r.factH);
+    aoa.push([
+      i+1, r.docName, r.code, r.docType, r.dept, r.position,
+      fmtDate(r.dateCreate), fmtDate(r.dateApprove), r.validUntil,
+      r.planH!==""?parseFloat(r.planH):"",
+      r.factH!==""?parseFloat(r.factH):"",
+      dev.abs!==null?dev.abs:"",
+      dev.pct!==null?dev.pct+"%":"",
+      r.base, r.status, r.storage, r.checkNote, r.note
+    ]);
+  });
+
+  // Totals
+  const tPlan = rows.reduce((s,r)=>s+(parseFloat(r.planH)||0),0);
+  const tFact = rows.reduce((s,r)=>s+(parseFloat(r.factH)||0),0);
+  const tDev  = parseFloat((tFact-tPlan).toFixed(2));
+  const tPct  = tPlan>0 ? parseFloat(((tDev/tPlan)*100).toFixed(1))+"%" : "н/д";
+  aoa.push(["ИТОГО:","","","","","","","","",tPlan,tFact,tDev,tPct,"","","","",""]);
+
+  const ws1 = XLSX.utils.aoa_to_sheet(aoa);
+  ws1["!cols"]   = [{wch:5},{wch:36},{wch:16},{wch:22},{wch:24},{wch:22},{wch:13},{wch:14},{wch:14},{wch:12},{wch:12},{wch:12},{wch:11},{wch:26},{wch:20},{wch:22},{wch:18},{wch:22}];
+  ws1["!merges"] = [{s:{r:0,c:0},e:{r:0,c:17}},{s:{r:1,c:0},e:{r:1,c:17}}];
+  ws1["!rows"]   = [{hpt:36},{hpt:20},{hpt:18},{hpt:6},{hpt:48}];
+  XLSX.utils.book_append_sheet(wb, ws1, "Реестр документов");
+
+  // ── Sheet 2: Сводный анализ ──────────────────────────────────────────────────
+  const dm = {};
+  rows.forEach(r => {
+    if (!r.dept) return;
+    if (!dm[r.dept]) dm[r.dept]={cnt:0,plan:0,fact:0,active:0,pend:0,ann:0,need:0};
+    const d=dm[r.dept]; d.cnt++;
+    d.plan+=parseFloat(r.planH)||0; d.fact+=parseFloat(r.factH)||0;
+    if(r.status==="Действующий") d.active++;
+    if(r.status==="На согласовании") d.pend++;
+    if(r.status==="Аннулирован") d.ann++;
+    if(r.status==="Требует актуализации") d.need++;
+  });
+  const aoa2=[
+    ["СВОДНЫЙ АНАЛИЗ ТРУДОЁМКОСТИ ПО ПОДРАЗДЕЛЕНИЯМ","","","","","","","","","",""],
+    [`Период: ${meta.period||"—"}  |  Составил: ${meta.resp||"—"}  |  Организация: ${meta.org||"—"}`,"","","","","","","","","",""],
+    [],
+    ["Подразделение","Кол-во документов","Действующих","На согласовании","Аннулировано","Требует актуализации","Плановая, ч.-ч.","Фактическая, ч.-ч.","Отклонение, ч.-ч.","Отклонение, %","Оценка"]
+  ];
+  let tc=0,tp=0,tf=0,ta=0,tpe=0,tan=0,tne=0;
+  Object.entries(dm).forEach(([dept,d])=>{
+    const dv=d.plan>0?parseFloat(((d.fact-d.plan)/d.plan*100).toFixed(1)):null;
+    const ev=!d.plan?"нет данных":d.fact<=d.plan?"✔ В норме":d.fact/d.plan<=1.1?"⚠ Перерасход <10%":"✖ Перерасход >10%";
+    aoa2.push([dept,d.cnt,d.active,d.pend,d.ann,d.need,d.plan,d.fact,parseFloat((d.fact-d.plan).toFixed(1)),dv!==null?dv+"%":"н/д",ev]);
+    tc+=d.cnt;tp+=d.plan;tf+=d.fact;ta+=d.active;tpe+=d.pend;tan+=d.ann;tne+=d.need;
+  });
+  aoa2.push(["ИТОГО:",tc,ta,tpe,tan,tne,tp,tf,parseFloat((tf-tp).toFixed(1)),tp>0?parseFloat(((tf-tp)/tp*100).toFixed(1))+"%":"н/д",""]);
+  const ws2=XLSX.utils.aoa_to_sheet(aoa2);
+  ws2["!cols"]=[{wch:28},{wch:12},{wch:13},{wch:13},{wch:13},{wch:14},{wch:14},{wch:14},{wch:13},{wch:11},{wch:22}];
+  ws2["!merges"]=[{s:{r:0,c:0},e:{r:0,c:10}},{s:{r:1,c:0},e:{r:1,c:10}}];
+  ws2["!rows"]=[{hpt:30},{hpt:18},{hpt:6},{hpt:40}];
+  XLSX.utils.book_append_sheet(wb, ws2, "Сводный анализ");
+
+  // ── Sheet 3: Справочник ──────────────────────────────────────────────────────
+  const aoa3=[
+    ["СПРАВОЧНИК — ВИДЫ ДОКУМЕНТОВ, ПОДТВЕРЖДАЮЩИХ ТРУДОЁМКОСТЬ","","","","",""],
+    [],
+    ["Вид документа","Краткое обозначение","Нормативное основание","Ответственный","Периодичность / срок хранения","Примечание"],
+    ["Технологическая карта","ТК","ГОСТ Р ИСО 9001-2015","Технолог / ОГТ","По пересмотру / 5 лет","Нормы времени на операции"],
+    ["Нормативная карта трудозатрат","НК","ТК РФ ст. 160","Нормировщик / ОТиЗ","Ежегодно / 5 лет","Основной НД для расчёта ФОТ"],
+    ["Хронометражная карта","ХК","Рекомендации НИИ труда","Нормировщик","По необходимости / 3 года","Фактическое время операций"],
+    ["Табель учёта рабочего времени (Т-13)","Т-13","Постановление Госкомстата №1","Инспектор ОК","Ежемесячно / 5 лет","Унифицированная форма"],
+    ["Наряд-задание","НЗ","Положение об оплате труда","Мастер / нач. цеха","По факту / 3 года","Сдельная оплата"],
+    ["Акт выполненных работ","АВР","ГК РФ ст. 720","Руководитель проекта","По факту / 5 лет","Подрядные работы"],
+    ["Приказ об утверждении норм выработки","Пр","ТК РФ ст. 162","Директор / ОТиЗ","По изменению / постоянно","Уведомление за 2 мес."],
+    ["Плановая калькуляция трудозатрат","ПК","Внутренний стандарт","ПЭО / менеджер","На период / 5 лет","Проектная деятельность"],
+    ["Фотография рабочего дня","ФРД","Рекомендации НИИ труда","Нормировщик","По необходимости / 3 года","Анализ потерь времени"],
+    ["Маршрутная карта","МК","ГОСТ 3.1118-82 (ЕСТД)","Технолог","По пересмотру / 5 лет","Технологическая документация"],
+  ];
+  const ws3=XLSX.utils.aoa_to_sheet(aoa3);
+  ws3["!cols"]=[{wch:30},{wch:18},{wch:36},{wch:26},{wch:28},{wch:32}];
+  ws3["!merges"]=[{s:{r:0,c:0},e:{r:0,c:5}}];
+  XLSX.utils.book_append_sheet(wb, ws3, "Справочник");
+
+  // Download
+  const buf  = XLSX.write(wb, { bookType:"xlsx", type:"array" });
+  const blob = new Blob([buf], { type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+  const url  = URL.createObjectURL(blob);
+  const a    = document.createElement("a");
+  a.href     = url;
+  a.download = `Реестр_трудоёмкость_${new Date().toLocaleDateString("ru-RU").replace(/\./g,"-")}.xlsx`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+// ── UI primitives ──────────────────────────────────────────────────────────────
+const selectStyle = (hasVal, disabled) => ({
+  width:"100%", padding:"7px 10px", border:"1.5px solid #c8d8e8", borderRadius:7,
+  background: disabled?"#f0f4f8":"#f8fbff", fontSize:12,
+  color: hasVal?"#1e3a5f":"#94aabf", cursor: disabled?"not-allowed":"pointer",
+  outline:"none", appearance:"none",
+  backgroundImage:`url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%232E75B6'/%3E%3C/svg%3E")`,
+  backgroundRepeat:"no-repeat", backgroundPosition:"right 8px center",
+});
+
+function Sel({ value, onChange, options, placeholder, disabled }) {
+  return (
+    <select value={value} onChange={e=>onChange(e.target.value)} disabled={disabled} style={selectStyle(!!value,disabled)}>
+      <option value="">{placeholder||"— выбрать —"}</option>
+      {options.map(o=><option key={o.label||o} value={o.label||o}>{o.label||o}</option>)}
+    </select>
+  );
+}
+function Inp({ value, onChange, placeholder, type="text" }) {
+  return (
+    <input type={type} value={value} onChange={e=>onChange(e.target.value)} placeholder={placeholder}
+      style={{ width:"100%", padding:"7px 10px", border:"1.5px solid #c8d8e8", borderRadius:7,
+        background:"#f8fbff", fontSize:12, color:"#1e3a5f", outline:"none", boxSizing:"border-box" }}/>
+  );
+}
+function Lbl({ children }) {
+  return <div style={{ fontSize:10, fontWeight:700, color:"#4a6785", textTransform:"uppercase", letterSpacing:0.6, marginBottom:5 }}>{children}</div>;
+}
+
+// ── Row Modal ──────────────────────────────────────────────────────────────────
+function RowModal({ row, index, onSave, onClose }) {
+  const [d, setD] = useState({...row});
+  const set = k => v => setD(p => {
+    const n = {...p,[k]:v};
+    if (k==="docType") {
+      n.code = (DICT.prefixes[v]||"")+"-"+String(index+1).padStart(3,"0");
+      n.docName = v ? v+" №"+String(index+1).padStart(3,"0") : "";
+    }
+    if (k==="dept") n.position="";
+    return n;
+  });
+  const dev = calcDev(d.planH, d.factH);
+  const isOver = dev.abs!==null && dev.abs>0;
+  const devColor = isOver?"#ea580c":"#16a34a";
+
+  return (
+    <div style={{ position:"fixed",inset:0,background:"rgba(10,20,50,0.65)",zIndex:1000,display:"flex",alignItems:"center",justifyContent:"center",backdropFilter:"blur(4px)" }}>
+      <div style={{ background:"#fff",borderRadius:18,width:"min(820px,96vw)",maxHeight:"92vh",display:"flex",flexDirection:"column",boxShadow:"0 32px 100px rgba(0,0,0,0.35)",overflow:"hidden" }}>
+
+        {/* Header */}
+        <div style={{ background:"linear-gradient(135deg,#1F3864,#2E75B6)",padding:"20px 28px",display:"flex",alignItems:"center",justifyContent:"space-between" }}>
+          <div>
+            <div style={{ color:"#BDD7EE",fontSize:10,letterSpacing:2,textTransform:"uppercase",marginBottom:3 }}>СМК • Реестр трудоёмкости</div>
+            <div style={{ color:"#fff",fontSize:17,fontWeight:800 }}>Запись #{index+1}</div>
+          </div>
+          <button onClick={onClose} style={{ width:34,height:34,borderRadius:9,background:"rgba(255,255,255,0.15)",border:"none",color:"#fff",fontSize:20,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center" }}>×</button>
+        </div>
+
+        {/* Deviation banner */}
+        {dev.abs!==null && (
+          <div style={{ background:isOver?"#fff7ed":"#f0fdf4",borderBottom:`3px solid ${devColor}`,padding:"9px 28px",display:"flex",gap:28,alignItems:"center",fontSize:12 }}>
+            <span style={{color:"#64748b"}}>Отклонение:</span>
+            <span style={{ color:devColor,fontWeight:800,fontSize:14 }}>{dev.abs>0?"+":""}{dev.abs} ч.-ч.</span>
+            {dev.pct!==null && <span style={{ color:devColor,fontWeight:700 }}>{dev.pct>0?"+":""}{dev.pct}%</span>}
+            <span style={{ marginLeft:"auto",color:devColor,fontWeight:600,fontSize:11 }}>
+              {isOver?"⚠ Перерасход трудозатрат":"✔ В пределах нормы"}
+            </span>
+          </div>
+        )}
+
+        {/* Fields */}
+        <div style={{ overflowY:"auto",padding:"20px 28px",display:"grid",gridTemplateColumns:"1fr 1fr",gap:"14px 22px" }}>
+          <div><Lbl>Вид документа *</Lbl><Sel value={d.docType} onChange={set("docType")} options={DICT.docTypes}/></div>
+          <div><Lbl>Наименование документа *</Lbl><Inp value={d.docName} onChange={set("docName")} placeholder="Автозаполнение или вручную"/></div>
+          <div><Lbl>Шифр / обозначение</Lbl><Inp value={d.code} onChange={set("code")} placeholder="Пр: ТК-001"/></div>
+          <div><Lbl>Нормативное основание</Lbl><Sel value={d.base} onChange={set("base")} options={DICT.bases}/></div>
+          <div><Lbl>Подразделение *</Lbl><Sel value={d.dept} onChange={set("dept")} options={DICT.departments}/></div>
+          <div><Lbl>Должность исполнителя</Lbl><Sel value={d.position} onChange={set("position")} options={d.dept?DICT.positions[d.dept]||[]:[]}/></div>
+          <div><Lbl>Дата создания</Lbl><Inp type="date" value={d.dateCreate} onChange={set("dateCreate")}/></div>
+          <div><Lbl>Дата утверждения</Lbl><Inp type="date" value={d.dateApprove} onChange={set("dateApprove")}/></div>
+          <div><Lbl>Срок действия</Lbl><Inp value={d.validUntil} onChange={set("validUntil")} placeholder="31.12.2026 или Бессрочно"/></div>
+          <div><Lbl>Статус документа *</Lbl><Sel value={d.status} onChange={set("status")} options={DICT.statuses}/></div>
+          <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:12 }}>
+            <div><Lbl>План, ч.-ч.</Lbl><Inp type="number" value={d.planH} onChange={set("planH")} placeholder="0"/></div>
+            <div><Lbl>Факт, ч.-ч.</Lbl><Inp type="number" value={d.factH} onChange={set("factH")} placeholder="0"/></div>
+          </div>
+          <div><Lbl>Место хранения</Lbl><Sel value={d.storage} onChange={set("storage")} options={DICT.storages}/></div>
+          <div><Lbl>Отметка о проверке</Lbl><Inp value={d.checkNote} onChange={set("checkNote")} placeholder="Проверен ДД.ММ.ГГГГ"/></div>
+          <div style={{gridColumn:"1/-1"}}><Lbl>Примечание</Lbl><Inp value={d.note} onChange={set("note")} placeholder="Свободный текст"/></div>
+        </div>
+
+        {/* Footer */}
+        <div style={{ padding:"13px 28px",borderTop:"1px solid #e2eaf4",display:"flex",gap:10,justifyContent:"flex-end",background:"#f8fbff" }}>
+          <button onClick={onClose} style={{ padding:"9px 22px",border:"1.5px solid #c8d8e8",borderRadius:9,background:"#fff",color:"#4a6785",fontSize:13,cursor:"pointer",fontWeight:500 }}>Отмена</button>
+          <button onClick={()=>onSave(d)} style={{ padding:"9px 26px",border:"none",borderRadius:9,background:"linear-gradient(135deg,#1F3864,#2E75B6)",color:"#fff",fontSize:13,cursor:"pointer",fontWeight:700,boxShadow:"0 4px 16px rgba(46,117,182,0.35)" }}>
+            Сохранить запись
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Badge({ label }) {
+  const s = DICT.statuses.find(x=>x.label===label)||{color:"#64748b"};
+  return <span style={{ background:s.color+"22",color:s.color,border:`1px solid ${s.color}44`,borderRadius:20,padding:"2px 10px",fontSize:10,fontWeight:700,whiteSpace:"nowrap" }}>{label||"—"}</span>;
+}
+
+// ── Main ───────────────────────────────────────────────────────────────────────
+export default function App() {
+  const [rows, setRows]       = useState([]);
+  const [modal, setModal]     = useState(null);
+  const [meta, setMeta]       = useState({ org:"",dept:"",period:"",resp:"" });
+  const [showMeta, setShowMeta] = useState(false);
+  const [filter, setFilter]   = useState({ dept:"",status:"" });
+  const [exporting, setExporting] = useState(false);
+
+  const openNew  = () => setModal({ index:rows.length, row:EMPTY() });
+  const openEdit = i  => setModal({ index:i, row:{...rows[i]} });
+  const close    = () => setModal(null);
+  const saveRow  = data => {
+    if (modal.index>=rows.length) setRows(p=>[...p,data]);
+    else setRows(p=>p.map((r,i)=>i===modal.index?data:r));
+    setModal(null);
+  };
+  const del = i => { if(window.confirm("Удалить запись?")) setRows(p=>p.filter((_,idx)=>idx!==i)); };
+
+  const doExport = () => {
+    setExporting(true);
+    setTimeout(()=>{ exportXLSX(rows,meta); setExporting(false); },80);
+  };
+
+  const filtered = rows.filter(r=>
+    (!filter.dept  ||r.dept===filter.dept)&&
+    (!filter.status||r.status===filter.status)
+  );
+  const tPlan = rows.reduce((s,r)=>s+(parseFloat(r.planH)||0),0);
+  const tFact = rows.reduce((s,r)=>s+(parseFloat(r.factH)||0),0);
+  const tDev  = tFact - tPlan;
+
+  return (
+    <div style={{ minHeight:"100vh",background:"linear-gradient(160deg,#0f1e3c 0%,#1a3261 60%,#0f1e3c 100%)",fontFamily:"'Segoe UI',system-ui,sans-serif" }}>
+
+      {/* TOP BAR */}
+      <div style={{ background:"rgba(255,255,255,0.05)",borderBottom:"1px solid rgba(255,255,255,0.08)",padding:"13px 24px",display:"flex",alignItems:"center",gap:14,flexWrap:"wrap" }}>
+        <div style={{ display:"flex",alignItems:"center",gap:12 }}>
+          <div style={{ width:40,height:40,borderRadius:11,background:"linear-gradient(135deg,#2E75B6,#70AD47)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:20,boxShadow:"0 4px 16px rgba(46,117,182,0.4)" }}>📋</div>
+          <div>
+            <div style={{ color:"#fff",fontWeight:800,fontSize:15 }}>Реестр документов трудоёмкости</div>
+            <div style={{ color:"#7fa8cc",fontSize:10,letterSpacing:0.5 }}>Система менеджмента качества • Форма СМК-ТР-01</div>
+          </div>
+        </div>
+        <div style={{ marginLeft:"auto",display:"flex",gap:9,flexWrap:"wrap" }}>
+          <button onClick={()=>setShowMeta(p=>!p)} style={{ padding:"8px 16px",background:"rgba(255,255,255,0.1)",border:"1px solid rgba(255,255,255,0.18)",borderRadius:9,color:"#BDD7EE",fontSize:12,cursor:"pointer",fontWeight:500 }}>
+            {showMeta?"▲":"▼"} Реквизиты
+          </button>
+          <button onClick={doExport} disabled={!rows.length||exporting}
+            style={{ padding:"8px 18px",background:rows.length?"linear-gradient(135deg,#548235,#70AD47)":"#3a4a5a",border:"none",borderRadius:9,color:"#fff",fontSize:12,cursor:rows.length?"pointer":"not-allowed",fontWeight:700,boxShadow:rows.length?"0 4px 14px rgba(84,130,53,0.45)":"none",display:"flex",alignItems:"center",gap:6 }}>
+            {exporting?"⏳ Формируется...":"⬇ Скачать .xlsx"}
+          </button>
+          <button onClick={openNew} style={{ padding:"8px 20px",background:"linear-gradient(135deg,#2E75B6,#1F3864)",border:"none",borderRadius:9,color:"#fff",fontSize:12,cursor:"pointer",fontWeight:700,boxShadow:"0 4px 14px rgba(46,117,182,0.45)" }}>
+            + Добавить запись
+          </button>
+        </div>
+      </div>
+
+      {/* META PANEL */}
+      {showMeta&&(
+        <div style={{ background:"rgba(255,255,255,0.06)",borderBottom:"1px solid rgba(255,255,255,0.08)",padding:"16px 24px",display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(200px,1fr))",gap:14 }}>
+          {[["org","Организация","ООО «Название»"],["dept","Подразделение","ОТиЗ"],["period","Период","2024 год"],["resp","Ответственный","Иванов И.И."]].map(([k,l,ph])=>(
+            <div key={k}>
+              <div style={{ color:"#7fa8cc",fontSize:10,fontWeight:700,textTransform:"uppercase",letterSpacing:0.8,marginBottom:5 }}>{l}</div>
+              <input value={meta[k]} onChange={e=>setMeta(p=>({...p,[k]:e.target.value}))} placeholder={ph}
+                style={{ width:"100%",background:"rgba(255,255,255,0.1)",border:"1px solid rgba(255,255,255,0.2)",borderRadius:8,padding:"7px 11px",color:"#fff",fontSize:12,outline:"none",boxSizing:"border-box" }}/>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div style={{ padding:"20px 24px" }}>
+
+        {/* STATS */}
+        <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(170px,1fr))",gap:12,marginBottom:18 }}>
+          {[
+            {icon:"📄",label:"Документов",    value:rows.length||"0"},
+            {icon:"📊",label:"Плановая, ч.-ч.",value:rows.length?tPlan.toFixed(1):"—"},
+            {icon:"⏱",label:"Фактическая, ч.-ч.",value:rows.length?tFact.toFixed(1):"—"},
+            {icon:tDev>0?"⚠":"✔",label:"Отклонение, ч.-ч.",value:rows.length?(tDev>0?"+":"")+tDev.toFixed(1):"—",accent:rows.length?(tDev>0?"#f97316":"#4ade80"):null},
+          ].map(({icon,label,value,accent})=>(
+            <div key={label} style={{ background:"rgba(255,255,255,0.07)",borderRadius:13,padding:"16px 18px",border:"1px solid rgba(255,255,255,0.09)" }}>
+              <div style={{ fontSize:22,marginBottom:7 }}>{icon}</div>
+              <div style={{ color:accent||"#fff",fontSize:22,fontWeight:800 }}>{value}</div>
+              <div style={{ color:"#7fa8cc",fontSize:10,marginTop:3 }}>{label}</div>
+            </div>
+          ))}
+        </div>
+
+        {/* FILTERS */}
+        {rows.length>0&&(
+          <div style={{ background:"rgba(255,255,255,0.06)",borderRadius:11,padding:"11px 16px",marginBottom:14,display:"flex",gap:12,alignItems:"center",flexWrap:"wrap",border:"1px solid rgba(255,255,255,0.09)" }}>
+            <span style={{ color:"#7fa8cc",fontSize:10,fontWeight:700,textTransform:"uppercase",letterSpacing:0.8 }}>Фильтры:</span>
+            {[
+              {key:"dept",  label:"Подразделение", opts:[...new Set(rows.map(r=>r.dept))].filter(Boolean)},
+              {key:"status",label:"Статус",         opts:[...new Set(rows.map(r=>r.status))].filter(Boolean)},
+            ].map(({key,label,opts})=>(
+              <select key={key} value={filter[key]} onChange={e=>setFilter(p=>({...p,[key]:e.target.value}))}
+                style={{ padding:"6px 10px",background:"rgba(255,255,255,0.1)",border:"1px solid rgba(255,255,255,0.2)",borderRadius:7,color:filter[key]?"#fff":"#7fa8cc",fontSize:11,cursor:"pointer",outline:"none" }}>
+                <option value="">{label}: все</option>
+                {opts.map(o=><option key={o} value={o}>{o}</option>)}
+              </select>
+            ))}
+            {(filter.dept||filter.status)&&(
+              <button onClick={()=>setFilter({dept:"",status:""})} style={{ padding:"5px 12px",background:"rgba(220,38,38,0.2)",border:"1px solid rgba(220,38,38,0.35)",borderRadius:7,color:"#fca5a5",fontSize:11,cursor:"pointer" }}>× Сбросить</button>
+            )}
+            {filtered.length!==rows.length&&<span style={{ marginLeft:"auto",color:"#7fa8cc",fontSize:11 }}>Показано {filtered.length} из {rows.length}</span>}
+          </div>
+        )}
+
+        {/* TABLE / EMPTY */}
+        {rows.length===0?(
+          <div style={{ background:"rgba(255,255,255,0.04)",borderRadius:18,padding:"70px 20px",textAlign:"center",border:"2px dashed rgba(255,255,255,0.1)" }}>
+            <div style={{ fontSize:52,marginBottom:16 }}>📋</div>
+            <div style={{ color:"#BDD7EE",fontSize:19,fontWeight:700,marginBottom:8 }}>Реестр пуст</div>
+            <div style={{ color:"#7fa8cc",fontSize:13,marginBottom:26 }}>Добавьте первый документ, подтверждающий трудоёмкость</div>
+            <button onClick={openNew} style={{ padding:"13px 32px",background:"linear-gradient(135deg,#2E75B6,#1F3864)",border:"none",borderRadius:12,color:"#fff",fontSize:14,cursor:"pointer",fontWeight:700,boxShadow:"0 6px 20px rgba(46,117,182,0.4)" }}>
+              + Добавить первую запись
+            </button>
+          </div>
+        ):(
+          <div style={{ background:"rgba(255,255,255,0.04)",borderRadius:14,border:"1px solid rgba(255,255,255,0.09)",overflow:"hidden" }}>
+            <div style={{ overflowX:"auto" }}>
+              <table style={{ width:"100%",borderCollapse:"collapse",minWidth:860 }}>
+                <thead>
+                  <tr style={{ background:"rgba(46,117,182,0.35)" }}>
+                    {["№","Документ","Подразделение","Даты","Трудоёмкость","Отклонение","Статус",""].map(h=>(
+                      <th key={h} style={{ padding:"11px 13px",color:"#BDD7EE",fontSize:10,fontWeight:700,textTransform:"uppercase",letterSpacing:0.7,textAlign:h==="№"?"center":"left",whiteSpace:"nowrap",borderBottom:"1px solid rgba(255,255,255,0.1)" }}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.map(row=>{
+                    const ri=rows.indexOf(row);
+                    const dev=calcDev(row.planH,row.factH);
+                    const over=dev.abs!==null&&dev.abs>0;
+                    return (
+                      <tr key={row.id} style={{ borderBottom:"1px solid rgba(255,255,255,0.05)",transition:"background .12s" }}
+                        onMouseEnter={e=>e.currentTarget.style.background="rgba(255,255,255,0.05)"}
+                        onMouseLeave={e=>e.currentTarget.style.background="transparent"}>
+                        <td style={{ padding:"12px 13px",color:"#7fa8cc",fontSize:12,textAlign:"center",fontWeight:700 }}>{ri+1}</td>
+                        <td style={{ padding:"12px 13px" }}>
+                          <div style={{ color:"#e2eaf4",fontSize:12,fontWeight:600,marginBottom:2 }}>{row.docName||<span style={{color:"#4a6785"}}>—</span>}</div>
+                          <div style={{ color:"#7fa8cc",fontSize:10 }}>{row.code}{row.docType?` • ${row.docType}`:""}</div>
+                        </td>
+                        <td style={{ padding:"12px 13px" }}>
+                          <div style={{ color:"#e2eaf4",fontSize:11 }}>{row.dept||"—"}</div>
+                          <div style={{ color:"#7fa8cc",fontSize:10 }}>{row.position}</div>
+                        </td>
+                        <td style={{ padding:"12px 13px" }}>
+                          <div style={{ color:"#BDD7EE",fontSize:10 }}>Создан: {fmtDate(row.dateCreate)||"—"}</div>
+                          <div style={{ color:"#7fa8cc",fontSize:10 }}>Утв.: {fmtDate(row.dateApprove)||"—"}</div>
+                        </td>
+                        <td style={{ padding:"12px 13px" }}>
+                          <div style={{ display:"flex",gap:12,fontSize:11 }}>
+                            <span><span style={{color:"#7fa8cc"}}>П:</span> <b style={{color:"#BDD7EE"}}>{row.planH||"—"}</b></span>
+                            <span><span style={{color:"#7fa8cc"}}>Ф:</span> <b style={{color:"#BDD7EE"}}>{row.factH||"—"}</b></span>
+                          </div>
+                        </td>
+                        <td style={{ padding:"12px 13px" }}>
+                          {dev.abs!==null?(
+                            <div>
+                              <span style={{ color:over?"#f97316":"#4ade80",fontWeight:800,fontSize:13 }}>{dev.abs>0?"+":""}{dev.abs}</span>
+                              {dev.pct!==null&&<div style={{ color:over?"#f97316":"#4ade80",fontSize:10 }}>{dev.pct>0?"+":""}{dev.pct}%</div>}
+                            </div>
+                          ):<span style={{color:"#4a6785"}}>—</span>}
+                        </td>
+                        <td style={{ padding:"12px 13px" }}><Badge label={row.status}/></td>
+                        <td style={{ padding:"12px 13px" }}>
+                          <div style={{ display:"flex",gap:6 }}>
+                            <button onClick={()=>openEdit(ri)} style={{ padding:"5px 13px",background:"rgba(46,117,182,0.25)",border:"1px solid rgba(46,117,182,0.4)",borderRadius:7,color:"#93c5fd",fontSize:11,cursor:"pointer",fontWeight:500 }}>✏</button>
+                            <button onClick={()=>del(ri)} style={{ padding:"5px 11px",background:"rgba(220,38,38,0.15)",border:"1px solid rgba(220,38,38,0.3)",borderRadius:7,color:"#fca5a5",fontSize:11,cursor:"pointer" }}>✕</button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div style={{ padding:"12px 16px",borderTop:"1px solid rgba(255,255,255,0.07)",textAlign:"center" }}>
+              <button onClick={openNew} style={{ padding:"9px 26px",background:"rgba(255,255,255,0.07)",border:"1.5px dashed rgba(255,255,255,0.18)",borderRadius:9,color:"#BDD7EE",fontSize:12,cursor:"pointer",fontWeight:500 }}>
+                + Добавить ещё одну запись
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div style={{ marginTop:18,color:"#2d4a68",fontSize:10,textAlign:"center" }}>
+          Форма СМК-ТР-01 • Данные хранятся в сессии браузера • Кнопка «Скачать .xlsx» генерирует Excel-файл с 3 листами
+        </div>
+      </div>
+
+      {modal&&<RowModal row={modal.row} index={modal.index} onSave={saveRow} onClose={close}/>}
+    </div>
+  );
+}
